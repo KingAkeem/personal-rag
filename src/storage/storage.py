@@ -57,7 +57,7 @@ class VectorStorage(ABC):
                       filename: str, 
                       get_embedding_fn: callable,
                       chunk_size: int = 500,
-                      overlap: int = 50) -> str:
+                      overlap: int = 50, *, owner: str) -> str:
         """
         Store a document by chunking it and generating embeddings
         
@@ -75,7 +75,7 @@ class VectorStorage(ABC):
     @abstractmethod
     def store_chunks(self, 
                     chunks: List[DocumentChunk],
-                    get_embedding_fn: callable) -> int:
+                    get_embedding_fn: callable, *, owner: str) -> int:
         """
         Store multiple document chunks with embeddings
         
@@ -92,7 +92,7 @@ class VectorStorage(ABC):
                       query: str, 
                       get_embedding_fn: callable,
                       k: int = 3,
-                      filters: Optional[Dict[str, Any]] = None) -> List[SearchResult]:
+                      filters: Optional[Dict[str, Any]] = None, *, owner: str) -> List[SearchResult]:
         """
         Search for similar chunks using vector similarity
         
@@ -107,7 +107,7 @@ class VectorStorage(ABC):
         pass
     
     @abstractmethod
-    def delete_document(self, filename: str) -> bool:
+    def delete_document(self, filename: str, *, owner: str) -> bool:
         """
         Delete all chunks of a specific document
         
@@ -119,7 +119,7 @@ class VectorStorage(ABC):
         pass
     
     @abstractmethod
-    def get_document_chunks(self, filename: str) -> List[DocumentChunk]:
+    def get_document_chunks(self, filename: str, *, owner: str) -> List[DocumentChunk]:
         """
         Retrieve all chunks of a specific document
         

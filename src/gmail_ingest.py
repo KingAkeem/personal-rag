@@ -1,17 +1,20 @@
 # gmail_ingest.py
-import os
 import base64
+import hashlib
+import json
 import re
-import tempfile
-from typing import List, Tuple, Dict, Optional, Callable
+import threading
+import time
+from urllib.parse import urlsplit, parse_qs
+from typing import List, Tuple, Dict, Optional
 
 import gradio as gr
 from bs4 import BeautifulSoup
 
 from googleapiclient.discovery import build
-from google_auth_oauthlib.flow import InstalledAppFlow
-from google.oauth2.credentials import Credentials
-from google.auth.transport.requests import Request
+from google_auth_oauthlib.flow import Flow
+
+from security_config import owner
 
 # ===== Gmail OAuth / Fetch Helpers =====
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
@@ -24,35 +27,6 @@ def _clean_text(s: str) -> str:
     s = s.replace("\r", "")
     s = re.sub(r"\n{3,}", "\n\n", s)  # collapse big gaps
     return "\n".join(line.rstrip() for line in s.splitlines()).strip()
-
-def _get_gmail_service(token_path: str, client_secret_path: str):
-    creds = None
-    if os.path.exists(token_path):
-        try:
-            creds = Credentials.from_authorized_user_file(token_path, GMAIL_SCOPES)
-        except Exception:
-            creds = None
-
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-            # Save the refreshed token
-            with open(token_path, "w") as f:
-                f.write(creds.to_json())
-        else:
-            if not os.path.exists(client_secret_path):
-                raise RuntimeError("Missing client_secrets.json for Gmail OAuth.")
-            
-            from google_auth_oauthlib.flow import InstalledAppFlow
-            flow = InstalledAppFlow.from_client_secrets_file(
-                client_secret_path, GMAIL_SCOPES
-            )
-            creds = flow.run_local_server(port=0)  # or run_console() if you prefer
-            
-        with open(token_path, "w") as f:
-            f.write(creds.to_json())
-
-    return build("gmail", "v1", credentials=creds)
 
 def _list_message_ids(service, max_results: int, query: Optional[str]) -> List[str]:
     ids, next_page = [], None
@@ -129,223 +103,134 @@ def _fetch_messages(service, message_ids: List[str]) -> List[Dict]:
         })
     return out
 
-# ===== Public UI Mount (no Blocks param needed) =====
-def add_gmail_tab(
-    store_email_fn: Callable[[Dict], str],
-    default_query: str = "in:inbox newer_than:30d",
-):
+class GmailSessions:
+    """Hold OAuth material only in memory, keyed by authenticated login and browser session."""
+
+    def __init__(self, ttl=1800):
+        self.ttl = ttl
+        self.entries = {}
+        self.lock = threading.RLock()
+
+    @staticmethod
+    def key(request):
+        username = owner(request)
+        if not request.session_hash:
+            raise PermissionError("A browser session is required")
+        cookie_id = request.request.app.cookie_id
+        token = (request.cookies.get(f"access-token-{cookie_id}")
+                 or request.cookies.get(f"access-token-unsecure-{cookie_id}"))
+        if not token:
+            raise PermissionError("A signed-in browser session is required")
+        return username, request.session_hash, hashlib.sha256(token.encode()).digest()
+
+    def clear(self, key):
+        with self.lock:
+            entry = self.entries.pop(key, None)
+            if entry:
+                entry["timer"].cancel()
+
+    def set(self, key, **values):
+        with self.lock:
+            self.clear(key)
+            deadline = time.monotonic() + self.ttl
+
+            def expire():
+                with self.lock:
+                    current = self.entries.get(key)
+                    if current and current["deadline"] == deadline:
+                        self.clear(key)
+
+            timer = threading.Timer(self.ttl, expire)
+            timer.daemon = True
+            self.entries[key] = dict(values, timer=timer, deadline=deadline)
+            timer.start()
+
+    def get(self, key, field):
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry and time.monotonic() < entry["deadline"] and field in entry:
+                return entry[field]
+            raise PermissionError("Authorize Gmail in this browser session first")
+
+    def disconnect(self, request: gr.Request):
+        if request and request.username and request.session_hash:
+            self.clear(self.key(request))
+
+
+REDIRECT_URI = "http://127.0.0.1:53682/"
+
+
+class GmailActions:
+    def __init__(self, store_email):
+        self.sessions = GmailSessions()
+        self.store_email = store_email
+
+    def authorize(self, client_json, request: gr.Request):
+        key = self.sessions.key(request)
+        self.sessions.clear(key)
+        try:
+            client = json.loads(client_json)["installed"]
+            config = {"installed": {
+                "client_id": client["client_id"],
+                "client_secret": client["client_secret"],
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }}
+            flow = Flow.from_client_config(config, scopes=GMAIL_SCOPES,
+                                           redirect_uri=REDIRECT_URI, autogenerate_code_verifier=True)
+            url, state = flow.authorization_url(prompt="consent", access_type="offline")
+        except (ValueError, KeyError, TypeError):
+            raise gr.Error("Paste a Google Desktop OAuth client configuration") from None
+        self.sessions.set(key, pending=(flow, state))
+        return url, ""
+
+    def exchange(self, redirect, request: gr.Request):
+        key = self.sessions.key(request)
+        flow, state = self.sessions.get(key, "pending")
+        location = urlsplit(redirect.strip())
+        params = parse_qs(location.query)
+        if (location._replace(query="", fragment="").geturl() != REDIRECT_URI
+                or params.get("state") != [state] or len(params.get("code", [])) != 1):
+            raise gr.Error("Use the redirect URL from this authorization")
+        try:
+            flow.fetch_token(code=params["code"][0])
+        except Exception:
+            raise gr.Error("Google declined the code. Start authorization again.") from None
+        with self.sessions.lock:
+            if self.sessions.get(key, "pending")[0] is not flow:
+                raise PermissionError("Authorization was replaced")
+            self.sessions.set(key, credentials=flow.credentials)
+        return "Authorized for this session.", ""
+
+    def fetch(self, query, maximum, request: gr.Request):
+        key = self.sessions.key(request)
+        credentials = self.sessions.get(key, "credentials")
+        service = build("gmail", "v1", credentials=credentials)
+        ids = _list_message_ids(service, int(maximum), query)
+        total = 0
+        for start in range(0, len(ids), 50):
+            if self.sessions.get(key, "credentials") is not credentials:
+                raise PermissionError("Authorization was replaced")
+            for message in _fetch_messages(service, ids[start:start + 50]):
+                self.store_email(message, key[0])
+                total += 1
+        return f"Ingested {total} messages."
+
+
+def add_gmail_tab(store_email_fn, default_query):
+    actions = GmailActions(store_email_fn)
     with gr.Tab("Gmail"):
-        gr.Markdown("### Connect Gmail and ingest emails into your knowledge base")
-
-        # Per-session state
-        session_token_dir = gr.State(value=None)
-        session_auth_ok = gr.State(value=False)
-        auth_url_state = gr.State(value="")  # Store auth URL
-
-        client_secret_uploader = gr.File(
-            label="Upload your Google OAuth client_secrets.json",
-            file_types=[".json"],
-            type="filepath"
-        )
-
-        with gr.Row():
-            gmail_query = gr.Textbox(
-                label="Gmail search query",
-                value=default_query,
-                placeholder="e.g., from:boss@company.com newer_than:90d"
-            )
-            gmail_max = gr.Slider(1, 2000, value=200, step=1, label="Max emails")
-
-        with gr.Row():
-            authorize_btn = gr.Button("1) Authorize Gmail")
-            auth_code_input = gr.Textbox(
-                label="Enter authorization code",
-                placeholder="Paste the code from Google here"
-            )
-            submit_code_btn = gr.Button("Submit Code", variant="primary")
-            fetch_btn = gr.Button("2) Fetch & Ingest", variant="primary")
-
-        auth_url_display = gr.Markdown()
-        gmail_log = gr.Textbox(label="Logs", lines=18)
-
-        def init_session_dir():
-            d = tempfile.mkdtemp(prefix="gmail_oauth_")
-            return d, False, "", "Session directory created."
-        
-        def do_authorize(client_secret_path, token_dir):
-            try:
-                if not token_dir:
-                    token_dir = tempfile.mkdtemp(prefix="gmail_oauth_")
-
-                if not client_secret_path:
-                    return token_dir, False, "", "❌ Please upload client_secrets.json first."
-
-                # Get actual file path from Gradio file upload
-                actual_client_secret_path = client_secret_path['name'] if isinstance(client_secret_path, dict) else client_secret_path
-
-                from google_auth_oauthlib.flow import Flow
-                
-                flow = Flow.from_client_secrets_file(
-                    client_secrets_file=actual_client_secret_path,
-                    scopes=GMAIL_SCOPES
-                )
-                
-                # Use the correct OOB redirect URI
-                flow.redirect_uri = "urn:ietf:wg:oauth:2.0:oob"
-                
-                auth_url, state = flow.authorization_url(
-                    prompt='consent',
-                    access_type='offline'
-                )
-                
-                # Store only the necessary data (not the flow object)
-                auth_data = {
-                    'client_secret_path': actual_client_secret_path,
-                    'state': state,
-                    'redirect_uri': flow.redirect_uri,
-                    'client_config': flow.client_config  # Store client config to recreate flow
-                }
-                
-                auth_data_path = os.path.join(token_dir, "auth_data.json")
-                with open(auth_data_path, 'w') as f:
-                    import json
-                    json.dump(auth_data, f)
-                
-                # Also store client secrets separately for future use
-                secrets_backup_path = os.path.join(token_dir, "client_secrets_backup.json")
-                import shutil
-                shutil.copy2(actual_client_secret_path, secrets_backup_path)
-
-                auth_instructions = f"""
-                ## Authorization Required
-
-                1. Visit this URL: [{auth_url}]({auth_url})
-                2. Grant permissions  
-                3. Copy the authorization code
-                4. Paste it in the box below and click "Submit Code"
-                """
-                
-                return token_dir, False, auth_url, auth_instructions
-            except Exception as e:
-                return token_dir, False, "", f"❌ Authorization failed: {e}"
-
-        def submit_auth_code(token_dir, auth_code):
-            try:
-                if not token_dir:
-                    return token_dir, False, "❌ No session directory."
-                
-                token_path = os.path.join(token_dir, "token.json")
-                auth_data_path = os.path.join(token_dir, "auth_data.json")
-                secrets_backup_path = os.path.join(token_dir, "client_secrets_backup.json")
-                
-                if not os.path.exists(auth_data_path):
-                    return token_dir, False, "❌ No authorization data found. Please click 'Authorize Gmail' first."
-                
-                # Load auth data
-                import json
-                with open(auth_data_path, 'r') as f:
-                    auth_data = json.load(f)
-                
-                # Recreate the flow using the stored client config
-                from google_auth_oauthlib.flow import Flow
-                
-                # Use the backup client secrets file
-                flow = Flow.from_client_secrets_file(
-                    client_secrets_file=secrets_backup_path,
-                    scopes=GMAIL_SCOPES,
-                    state=auth_data['state']
-                )
-                flow.redirect_uri = auth_data['redirect_uri']
-                
-                # Exchange the code for tokens
-                flow.fetch_token(code=auth_code)
-                creds = flow.credentials
-                
-                # Save the credentials
-                with open(token_path, "w") as f:
-                    f.write(creds.to_json())
-                
-                # Clean up temporary files
-                os.remove(auth_data_path)
-                # Keep client_secrets_backup.json for future token refreshes
-                
-                return token_dir, True, "✅ Authorization successful! You can now fetch emails."
-            except Exception as e:
-                return token_dir, False, f"❌ Failed to exchange code: {e}"
-        
-        def do_fetch_and_ingest(token_dir, query, max_results):
-            if not token_dir:
-                return "❌ No session token directory. Click 'Authorize Gmail' first."
-            
-            token_path = os.path.join(token_dir, "token.json")
-            secrets_backup_path = os.path.join(token_dir, "client_secrets_backup.json")
-            
-            if not os.path.exists(token_path):
-                return "❌ Missing token.json. Click 'Authorize Gmail' first."
-
-            if not os.path.exists(secrets_backup_path):
-                return "❌ Missing client_secrets in this session. Re-authorize."
-
-            try:
-                # Use the backup client_secrets file that we stored during authorization
-                service = _get_gmail_service(token_path, secrets_backup_path)
-                ids = _list_message_ids(service, int(max_results), query)
-                if not ids:
-                    return f"ℹ️ No messages found for query: '{query or ''}'."
-
-                logs = [f"Found {len(ids)} messages. Fetching…"]
-                total = 0
-
-                for start in range(0, len(ids), 50):
-                    chunk_ids = ids[start:start+50]
-                    emails = _fetch_messages(service, chunk_ids)
-                    logs.append(f"- Downloaded {len(emails)} (total {start+len(emails)}/{len(ids)})")
-                    for e in emails:
-                        try:
-                            msg = store_email_fn(e)
-                            logs.append("  • " + msg)
-                        except Exception as ex:
-                            logs.append(f"  • ERR {e.get('subject','(no subject)')[:80]} — {ex}")
-                    total += len(emails)
-
-                logs.append(f"✅ Done. Ingested {total} messages.")
-                return "\n".join(logs[-1000:])
-            except Exception as e:
-                return f"❌ Error during fetch/ingest: {e}"
-
-        # Initialize
-        _dir, _ok, _url, _msg = init_session_dir()
-        session_token_dir.value = _dir
-        session_auth_ok.value = _ok
-        auth_url_state.value = _url
-        gmail_log.value = _msg
-
-        authorize_btn.click(
-            fn=do_authorize,
-            inputs=[client_secret_uploader, session_token_dir],
-            outputs=[session_token_dir, session_auth_ok, auth_url_state, gmail_log]
-        )
-
-        submit_code_btn.click(
-            fn=submit_auth_code,
-            inputs=[session_token_dir, auth_code_input],
-            outputs=[session_token_dir, session_auth_ok, gmail_log]
-        )
-
-        # Update auth URL display
-        def update_auth_display(auth_url):
-            if auth_url:
-                return f"**Authorization URL:** [Click here]({auth_url})"
-            return ""
-        
-        auth_url_state.change(
-            fn=update_auth_display,
-            inputs=[auth_url_state],
-            outputs=[auth_url_display]
-        )
-
-        fetch_btn.click(
-            fn=do_fetch_and_ingest,
-            inputs=[session_token_dir, gmail_query, gmail_max],
-            outputs=[gmail_log]
-        )
+        client = gr.Textbox(type="password", label="Paste Google Desktop OAuth client JSON")
+        authorize = gr.Button("1. Authorize Gmail")
+        url = gr.Textbox(label="Open this Google authorization URL", interactive=False)
+        redirect = gr.Textbox(type="password", label="Paste the complete localhost redirect URL",
+                              info="After consent, copy the address from the browser, even if the page cannot load.")
+        exchange = gr.Button("2. Complete authorization")
+        query = gr.Textbox(label="Gmail search query", value=default_query)
+        maximum = gr.Slider(1, 2000, value=200, step=1, label="Max emails")
+        fetch = gr.Button("3. Fetch and ingest")
+        result = gr.Textbox(label="Status", interactive=False)
+        authorize.click(actions.authorize, client, [url, client])
+        exchange.click(actions.exchange, redirect, [result, redirect])
+        fetch.click(actions.fetch, [query, maximum], result)
+    return actions.sessions.disconnect

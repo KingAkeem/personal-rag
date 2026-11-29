@@ -1,5 +1,7 @@
 #!/bin/bash
 
+set -e
+
 # Configuration
 DEFAULT_GPU="auto"  # Change to "amd" or "nvidia" to force a specific type
 
@@ -78,41 +80,8 @@ mkdir -p data/ollama
 echo -e "${GREEN}Starting services with $COMPOSE_FILE...${NC}"
 
 # Build and start services
-docker compose -f "$COMPOSE_FILE" build 
-docker compose -f "$COMPOSE_FILE" up -d
-
-# Wait for services to be ready
-echo -e "${YELLOW}Waiting for services to start...${NC}"
-
-# Wait for Elasticsearch to be healthy
-echo "Waiting for Elasticsearch..."
-for i in {1..30}; do
-    if curl -s -u elastic:changeme http://localhost:9200 > /dev/null 2>&1; then
-        echo -e "${GREEN}✓ Elasticsearch is ready${NC}"
-        break
-    fi
-    if [ $i -eq 30 ]; then
-        echo -e "${RED}✗ Elasticsearch failed to start within 5 minutes${NC}"
-        docker compose -f "$COMPOSE_FILE" logs elasticsearch
-        exit 1
-    fi
-    sleep 10
-done
-
-# Wait for Ollama to be healthy
-echo "Waiting for Ollama..."
-for i in {1..30}; do
-    if curl -s http://localhost:11434/api/tags > /dev/null 2>&1; then
-        echo -e "${GREEN}✓ Ollama is ready${NC}"
-        break
-    fi
-    if [ $i -eq 30 ]; then
-        echo -e "${RED}✗ Ollama failed to start within 5 minutes${NC}"
-        docker compose -f "$COMPOSE_FILE" logs ollama
-        exit 1
-    fi
-    sleep 10
-done
+docker compose -f "$COMPOSE_FILE" build
+docker compose -f "$COMPOSE_FILE" up -d --wait
 
 # Pull Ollama models with error handling
 echo -e "${YELLOW}Pulling Ollama models...${NC}"
@@ -129,24 +98,10 @@ for model in "${MODELS[@]}"; do
     fi
 done
 
-# Final health check
-echo -e "${YELLOW}Performing final health checks...${NC}"
-
-# Check if RAG app is running
-if docker ps | grep rag-app > /dev/null; then
-    echo -e "${GREEN}✓ RAG application is running${NC}"
-else
-    echo -e "${RED}✗ RAG application is not running${NC}"
-    docker compose -f "$COMPOSE_FILE" logs rag-app
-fi
-
 echo -e "${GREEN}Setup complete!${NC}"
 echo ""
 echo -e "${YELLOW}Access URLs:${NC}"
 echo -e "  Application:    http://localhost:7860"
-echo -e "  Elasticsearch:  http://localhost:9200"
-echo -e "  Kibana:         http://localhost:5601"
-echo -e "  Ollama API:     http://localhost:11434"
 echo ""
 echo -e "${YELLOW}GPU Configuration: ${GPU_TYPE}${NC}"
 echo -e "${YELLOW}To view logs: docker compose -f $COMPOSE_FILE logs -f${NC}"

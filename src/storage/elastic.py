@@ -14,57 +14,21 @@ class ElasticsearchStorage(VectorStorage):
         self.es_client = es_client
     
     def initialize(self) -> bool:
-        """Create Elasticsearch index with enhanced mapping for filename search"""
+        """Verify the provisioned index and its owner and vector mappings"""
         try:
-            if not self.es_client.indices.exists(index=self.index_name):
-                mapping = {
-                    "mappings": {
-                        "properties": {
-                            "content": {"type": "text"},
-                            "filename": {
-                                "type": "text",  # Changed to text for full-text search
-                                "fields": {
-                                    "keyword": {"type": "keyword"}  # Keep keyword for exact matches
-                                }
-                            },
-                            "filename_embedding": {  # NEW: Separate embedding for filename
-                                "type": "dense_vector",
-                                "dims": self.embedding_dim,
-                                "index": True,
-                                "similarity": "cosine"
-                            },
-                            "content_embedding": {  # RENAMED: Clearer distinction
-                                "type": "dense_vector",
-                                "dims": self.embedding_dim,
-                                "index": True,
-                                "similarity": "cosine"
-                            },
-                            "combined_embedding": {  # NEW: Content + filename embedding
-                                "type": "dense_vector", 
-                                "dims": self.embedding_dim,
-                                "index": True,
-                                "similarity": "cosine"
-                            },
-                            "chunk_index": {"type": "integer"},
-                            "chunk_id": {"type": "keyword"},
-                            "metadata": {"type": "object"},
-                            "timestamp": {"type": "date"}
-                        }
-                    }
-                }
-                self.es_client.indices.create(index=self.index_name, body=mapping)
-            else:
-                mappings = self.es_client.indices.get_mapping(index=self.index_name)
-                properties = mappings[self.index_name]["mappings"].get("properties", {})
-                for field in ("content_embedding", "filename_embedding", "combined_embedding"):
-                    current_dim = properties.get(field, {}).get("dims")
-                    if current_dim is not None and current_dim != self.embedding_dim:
-                        raise ValueError(
-                            f"Index {self.index_name!r} uses {current_dim}-dimension vectors "
-                            f"but the selected provider uses {self.embedding_dim}. "
-                            "Set INDEX_NAME to a new index and re-ingest documents."
-                        )
-            
+            mappings = self.es_client.indices.get_mapping(index=self.index_name)
+            properties = mappings[self.index_name]["mappings"].get("properties", {})
+            for field in ("content_embedding", "filename_embedding", "combined_embedding"):
+                current_dim = properties.get(field, {}).get("dims")
+                if current_dim is not None and current_dim != self.embedding_dim:
+                    raise ValueError(
+                        f"Index {self.index_name!r} uses {current_dim}-dimension vectors "
+                        f"but the selected provider uses {self.embedding_dim}. "
+                        "Set INDEX_NAME to a new index and re-ingest documents."
+                    )
+            if properties.get("owner", {}).get("type") != "keyword":
+                raise ValueError("Run index provisioning to install the owner mapping")
+
             self._initialized = True
             return True
         except Exception as e:
@@ -73,7 +37,7 @@ class ElasticsearchStorage(VectorStorage):
     
     def store_document(self, content: str, filename: str, get_embedding_fn: callable, 
                       chunk_size: int = 500, overlap: int = 50, 
-                      include_filename_in_search: bool = True) -> str:
+                      include_filename_in_search: bool = True, *, owner: str) -> str:
         """Store document with optional filename inclusion in search"""
         chunks = self.chunk_text(content, chunk_size, overlap)
         
@@ -91,16 +55,19 @@ class ElasticsearchStorage(VectorStorage):
             else:
                 chunk.combined_embedding = chunk.content_embedding
         
-        stored_count = self.store_chunks(chunks, get_embedding_fn)
+        stored_count = self.store_chunks(chunks, get_embedding_fn, owner=owner)
         return f"Indexed {stored_count} chunks from {filename}"
     
-    def store_chunks(self, chunks: List[DocumentChunk], get_embedding_fn: callable) -> int:
+    def store_chunks(self, chunks: List[DocumentChunk], get_embedding_fn: callable, *, owner: str) -> int:
         """Store chunks with multiple embedding strategies"""
+        if not owner:
+            raise ValueError("A document owner is required")
         stored_count = 0
         
         for chunk in chunks:
             try:
                 doc = {
+                    "owner": owner,
                     "content": chunk.content,
                     "filename": chunk.filename,
                     "content_embedding": chunk.content_embedding,
@@ -112,7 +79,7 @@ class ElasticsearchStorage(VectorStorage):
                     "timestamp": time.time() * 1000
                 }
                 
-                self.es_client.index(index=self.index_name, document=doc)
+                self.es_client.index(index=self.index_name, document=doc, op_type="create")
                 stored_count += 1
             except Exception as e:
                 print(f"Error storing chunk {chunk.chunk_id}: {e}")
@@ -121,52 +88,25 @@ class ElasticsearchStorage(VectorStorage):
     
     def search_similar(self, query: str, get_embedding_fn: callable, 
                       k: int = 3, filters: Optional[Dict[str, Any]] = None,
-                      search_type: str = "combined") -> List[SearchResult]:
+                      search_type: str = "combined", *, owner: str) -> List[SearchResult]:
         """Enhanced search with multiple strategies"""
         
-        if search_type == "filename_only":
-            return self._search_by_filename(query, k, filters)
-        elif search_type == "content_only":
-            return self._search_by_content(query, get_embedding_fn, k, filters)
-        elif search_type == "filename_text":
+        if not owner:
+            raise ValueError("A document owner is required")
+        filters = {**(filters or {}), "owner": owner}
+        if search_type == "filename_text":
             return self._search_filename_text(query, k, filters)
-        else:  # combined or default
-            return self._search_combined(query, get_embedding_fn, k, filters)
-    
-    def _search_by_content(self, query: str, get_embedding_fn: callable, 
-                          k: int = 3, filters: Optional[Dict[str, Any]] = None) -> List[SearchResult]:
-        """Search by content embedding only"""
-        query_embedding = get_embedding_fn(query)
-        return self._vector_search(query_embedding, "content_embedding", k, filters)
-    
-    def _search_by_filename(self, query: str, get_embedding_fn: callable, 
-                           k: int = 3, filters: Optional[Dict[str, Any]] = None) -> List[SearchResult]:
-        """Search by filename embedding only"""
-        query_embedding = get_embedding_fn(query)
-        return self._vector_search(query_embedding, "filename_embedding", k, filters)
-    
-    def _search_combined(self, query: str, get_embedding_fn: callable, 
-                        k: int = 3, filters: Optional[Dict[str, Any]] = None) -> List[SearchResult]:
-        """Search using combined content + filename embedding"""
-        query_embedding = get_embedding_fn(query)
-        return self._vector_search(query_embedding, "combined_embedding", k, filters)
-    
-    def _search_filename_text(self, query: str, k: int = 3, 
-                            filters: Optional[Dict[str, Any]] = None) -> List[SearchResult]:
-        """Traditional text search on filename"""
+        field = {"filename_only": "filename_embedding", "content_only": "content_embedding"}.get(
+            search_type, "combined_embedding"
+        )
+        return self._vector_search(get_embedding_fn(query), field, k, filters)
+
+    def _search_filename_text(self, query: str, k: int, filters: Dict[str, Any]) -> List[SearchResult]:
         try:
-            # Build base query
-            base_query = {"match": {"filename": query}}
-            
-            # Add filters if provided
-            if filters:
-                base_query = {
-                    "bool": {
-                        "must": [base_query],
-                        "filter": [{"term": {k: v}} for k, v in filters.items()]
-                    }
-                }
-            
+            base_query = {"bool": {
+                "must": [{"match": {"filename": query}}],
+                "filter": [{"term": {key: value}} for key, value in filters.items()],
+            }}
             response = self.es_client.search(
                 index=self.index_name,
                 body={
@@ -189,19 +129,12 @@ class ElasticsearchStorage(VectorStorage):
             print(f"Filename text search error: {e}")
             return []
     
-    def _vector_search(self, query_embedding: List[float], field: str, 
-                      k: int = 3, filters: Optional[Dict[str, Any]] = None) -> List[SearchResult]:
-        """Generic vector search implementation"""
+    def _vector_search(self, query_embedding: List[float], field: str,
+                       k: int, filters: Dict[str, Any]) -> List[SearchResult]:
         if not query_embedding:
             return []
-        
-        # Build filter query
-        filter_query = {"match_all": {}}
-        if filters:
-            filter_query = {"bool": {"must": []}}
-            for field_name, value in filters.items():
-                filter_query["bool"]["must"].append({"term": {field_name: value}})
-        
+
+        filter_query = {"bool": {"filter": [{"term": {key: value}} for key, value in filters.items()]}}
         script_query = {
             "script_score": {
                 "query": filter_query,
@@ -232,13 +165,13 @@ class ElasticsearchStorage(VectorStorage):
     
     def hybrid_search(self, query: str, get_embedding_fn: callable, 
                      k: int = 3, content_weight: float = 0.7, 
-                     filename_weight: float = 0.3) -> List[SearchResult]:
+                     filename_weight: float = 0.3, *, owner: str) -> List[SearchResult]:
         """Combine vector and text search for best results"""
         # Get content-based results
-        content_results = self._search_by_content(query, get_embedding_fn, k*2)
+        content_results = self.search_similar(query, get_embedding_fn, k*2, search_type="content_only", owner=owner)
         
         # Get filename-based results
-        filename_results = self._search_filename_text(query, k*2)
+        filename_results = self.search_similar(query, get_embedding_fn, k*2, search_type="filename_text", owner=owner)
         
         # Combine and re-rank
         all_results = {}
@@ -262,25 +195,25 @@ class ElasticsearchStorage(VectorStorage):
         sorted_results = sorted(all_results.values(), key=lambda x: x.score, reverse=True)
         return sorted_results[:k]
 
-    def delete_document(self, filename: str) -> bool:
+    def delete_document(self, filename: str, *, owner: str) -> bool:
         """Delete all chunks of a specific document"""
         try:
             response = self.es_client.delete_by_query(
                 index=self.index_name,
-                body={"query": {"term": {"filename": filename}}}
+                body={"query": {"bool": {"filter": [{"term": {"filename.keyword": filename}}, {"term": {"owner": owner}}]}}}
             )
             return response["deleted"] > 0
         except Exception as e:
             print(f"Error deleting document {filename}: {e}")
             return False
     
-    def get_document_chunks(self, filename: str) -> List[DocumentChunk]:
+    def get_document_chunks(self, filename: str, *, owner: str) -> List[DocumentChunk]:
         """Retrieve all chunks of a specific document"""
         try:
             response = self.es_client.search(
                 index=self.index_name,
                 body={
-                    "query": {"term": {"filename": filename}},
+                    "query": {"bool": {"filter": [{"term": {"filename.keyword": filename}}, {"term": {"owner": owner}}]}},
                     "sort": [{"chunk_index": {"order": "asc"}}],
                     "size": 1000
                 }

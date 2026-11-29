@@ -33,6 +33,9 @@ jobs:
       - name: Run unit tests
         run: PYTHONPATH=src:. python -m unittest discover -s tests -v
 
+      - name: Verify Gradio and Elasticsearch security boundaries
+        run: scripts/test-security.sh
+
       - name: Compile Python sources
         run: python -m compileall -q src benchmarks tests
 
@@ -52,11 +55,18 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Generate temporary Compose values
+        run: |
+          for key in ELASTIC_PASSWORD KIBANA_PASSWORD RAG_ES_PASSWORD; do
+            echo "$key=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          done
+          echo "RAG_USERS={\"ci\":\"$(openssl rand -hex 32)\"}" >> "$GITHUB_ENV"
+
       - name: Validate NVIDIA Compose config
-        run: docker compose -f docker-compose.nvidia.yml config
+        run: docker compose -f docker-compose.nvidia.yml config --quiet
 
       - name: Validate AMD Compose config
-        run: docker compose -f docker-compose.amd.yml config
+        run: docker compose -f docker-compose.amd.yml config --quiet
 
   docker:
     name: Docker build
