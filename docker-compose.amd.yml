@@ -1,5 +1,19 @@
 services:
+  config-check:
+    build: .
+    network_mode: none
+    command: ["python", "src/security_config.py"]
+    environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:?set ELASTIC_PASSWORD in .env}
+      - RAG_ES_PASSWORD=${RAG_ES_PASSWORD:?set RAG_ES_PASSWORD in .env}
+      - KIBANA_PASSWORD=${KIBANA_PASSWORD:?set KIBANA_PASSWORD in .env}
+      - RAG_USERS=${RAG_USERS:?set RAG_USERS in .env}
+      - INDEX_NAME=${INDEX_NAME:-personal_documents}
+
   elasticsearch:
+    depends_on:
+      config-check:
+        condition: service_completed_successfully
     image: docker.elastic.co/elasticsearch/elasticsearch:8.13.0
     container_name: elasticsearch
     environment:
@@ -7,32 +21,37 @@ services:
       - xpack.security.enabled=true
       - xpack.security.authc.api_key.enabled=true
       - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
-      - xpack.security.enrollment.enabled=true
+      - xpack.security.enrollment.enabled=false
+      - xpack.security.http.ssl.enabled=false
       - ingest.geoip.downloader.enabled=false  # Reduce startup time
-      - ELASTIC_PASSWORD=changeme  # Strong password for 'elastic' user
-    ports:
-      - "9200:9200"
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:?set ELASTIC_PASSWORD in .env}
     networks:
       - rag-network
     volumes:
       - elasticsearch_data:/usr/share/elasticsearch/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -s -u elastic:changeme http://localhost:9200 >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS -u elastic:\"$$ELASTIC_PASSWORD\" http://localhost:9200/_security/_authenticate >/dev/null"]
       interval: 10s
       timeout: 10s
       retries: 10
       start_period: 30s
   elasticsearch-setup:
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.13.0
-    container_name: elasticsearch-setup
+    build: .
     depends_on:
       elasticsearch:
         condition: service_healthy
     volumes:
-      - ./scripts/setup-elasticsearch.sh:/setup-elasticsearch.sh
+      - ./scripts/provision.py:/setup/provision.py:ro
+    environment:
+      - PYTHONPATH=/app/src
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:?set ELASTIC_PASSWORD in .env}
+      - RAG_ES_PASSWORD=${RAG_ES_PASSWORD:?set RAG_ES_PASSWORD in .env}
+      - KIBANA_PASSWORD=${KIBANA_PASSWORD:?set KIBANA_PASSWORD in .env}
+      - INDEX_NAME=${INDEX_NAME:-personal_documents}
+      - EMBEDDING_DIM=${EMBEDDING_DIM:-768}
     networks:
       - rag-network
-    command: ["/bin/bash", "/setup-elasticsearch.sh"]
+    command: ["python", "/setup/provision.py"]
 
   kibana:
     image: docker.elastic.co/kibana/kibana:8.13.0
@@ -40,17 +59,15 @@ services:
     environment:
       - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
       - ELASTICSEARCH_USERNAME=kibana_system
-      - ELASTICSEARCH_PASSWORD=changeme
+      - ELASTICSEARCH_PASSWORD=${KIBANA_PASSWORD:?set KIBANA_PASSWORD in .env}
       - XPACK_SECURITY_ENABLED=true
-    ports:
-      - "5601:5601"
     depends_on:
       elasticsearch-setup:
         condition: service_completed_successfully
     networks:
       - rag-network
     healthcheck:
-      test: ["CMD-SHELL", "curl -s -f -u kibana_system:changeme http://localhost:5601/api/status >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -s -f -u kibana_system:\"$$ELASTICSEARCH_PASSWORD\" http://localhost:5601/api/status >/dev/null || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -62,8 +79,6 @@ services:
     environment:
       HSA_OVERRIDE_GFX_VERSION: "10.3.0"
 
-    ports:
-      - "11434:11434"
     devices:
       - /dev/kfd
       - /dev/dri
@@ -77,7 +92,7 @@ services:
     networks:
       - rag-network
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      test: ["CMD", "ollama", "list"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -90,16 +105,16 @@ services:
         INSTALL_CPU_EMBEDDINGS: "${INSTALL_CPU_EMBEDDINGS:-false}"
     container_name: rag-app
     ports:
-      - "7860:7860"
+      - "127.0.0.1:7860:7860"
     depends_on:
-      elasticsearch:
-        condition: service_healthy
+      elasticsearch-setup:
+        condition: service_completed_successfully
       ollama:
         condition: service_started
     environment:
-      - ELASTICSEARCH_URL=http://elasticsearch:9200
-      - ELASTICSEARCH_USERNAME=elastic
-      - ELASTICSEARCH_PASSWORD=changeme
+      - ES_PASSWORD=${RAG_ES_PASSWORD:?set RAG_ES_PASSWORD in .env}
+      - RAG_USERS=${RAG_USERS:?set RAG_USERS in .env}
+      - GRADIO_SERVER_NAME=0.0.0.0
       - OLLAMA_HOST=http://ollama:11434
       - EMBEDDING_PROVIDER=${EMBEDDING_PROVIDER:-ollama}
       - EMBEDDING_MODEL=${EMBEDDING_MODEL:-}

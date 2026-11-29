@@ -2,6 +2,12 @@
 import logging
 import gradio as gr
 import os
+from starlette.middleware import Middleware
+from uploads import PrivateUploads, owns_upload
+from functools import partial
+from dataclasses import asdict
+
+from security_config import index_name, login_accounts, owner, secret
 
 from storage import create_storage
 from pypdf import PdfReader
@@ -9,7 +15,6 @@ from pypdf import PdfReader
 from embeddings import get_embedding, get_embedding_dimension
 from llm import rag_chat
 
-# NEW: import the Gmail tab helper
 from gmail_ingest import add_gmail_tab
 
 # Set up logging
@@ -17,32 +22,28 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger(__name__)
 
 # Constants
-INDEX_NAME = os.getenv("INDEX_NAME", "personal_documents")
-
-# Initialize Elasticsearch
-ES_HOST = os.getenv("ES_HOST", "elasticsearch")
-ES_PORT = os.getenv("ES_PORT", "9200")
-ES_USERNAME = os.getenv('ES_USERNAME', 'elastic')
-ES_PASSWORD = os.getenv('ES_PASSWORD', 'changeme')
+ACCOUNTS = login_accounts()
 storage = create_storage(
     "elasticsearch",
-    host=f"http://{ES_HOST}:{ES_PORT}",
-    username=ES_USERNAME,
-    password=ES_PASSWORD,
-    index_name=INDEX_NAME,
+    host=os.getenv("ES_URL") or f"http://{os.getenv('ES_HOST', 'elasticsearch')}:{os.getenv('ES_PORT', '9200')}",
+    password=secret("ES_PASSWORD", os.getenv("ES_PASSWORD")),
+    index_name=index_name(),
     embedding_dim=get_embedding_dimension()
 )
 
-def process_file(files):
+def process_file(files, request: gr.Request):
     """Process uploaded files"""
+    username = owner(request)
     if not files:
         return "Please upload files first."
 
     results = []
     for file in files:
+        if not owns_upload(username, file.name):
+            raise PermissionError("Upload this file while signed in")
+        filename = os.path.basename(file.name)
         try:
             content = ""
-            filename = os.path.basename(file.name)
             if filename.lower().endswith('.pdf'):
                 # Use PyPDF to read PDF files
                 reader = PdfReader(file)
@@ -53,6 +54,7 @@ def process_file(files):
                     content = f.read()
 
             result = storage.store_document(
+                owner=username,
                 content=content,
                 filename=filename,
                 get_embedding_fn=get_embedding,
@@ -67,14 +69,7 @@ def process_file(files):
 
     return "\n".join(results)
 
-def process_single_file(file):
-    """Wrapper for backward compatibility with single file processing"""
-    if file:
-        return process_file([file])
-    return "Please upload a file first."
-
-# NEW: adapter to store one email into your index
-def store_email_document(email_doc: dict) -> str:
+def store_email_document(email_doc: dict, username: str) -> str:
     """
     Adapts a Gmail email_doc into your storage format.
     Uses storage.store_document(get_embedding_fn=get_embedding).
@@ -91,6 +86,7 @@ def store_email_document(email_doc: dict) -> str:
     filename = f"gmail:{email_doc['id']}"
 
     res = storage.store_document(
+        owner=username,
         content=content,
         filename=filename,
         get_embedding_fn=get_embedding,
@@ -98,7 +94,7 @@ def store_email_document(email_doc: dict) -> str:
     return f"OK {subject[:80]} — {res}"
 
 # Create Gradio interface
-with gr.Blocks(theme=gr.themes.Soft(), title="Personal RAG Assistant") as app:
+with gr.Blocks(delete_cache=(3600, 3600), analytics_enabled=False, title="Personal RAG Assistant") as app:
     gr.Markdown("# 📚 Personal RAG Assistant")
     gr.Markdown("Upload your documents and chat with them using AI!")
     
@@ -132,38 +128,45 @@ with gr.Blocks(theme=gr.themes.Soft(), title="Personal RAG Assistant") as app:
         search_btn = gr.Button("Search")
     
     # Event handlers
-    def respond(message, chat_history, chunks):
-        chat_history.append([message, ""])
-        for response in rag_chat(message, chat_history, int(chunks), storage.search_similar, get_embedding):
-            chat_history[-1][1] = response
-            yield chat_history, ""
-    
+    def respond(message, chat_history, chunks, request: gr.Request):
+        search = partial(storage.search_similar, owner=owner(request))
+        history = []
+        for entry in chat_history or []:
+            content = entry["content"]
+            if isinstance(content, list):
+                content = " ".join(part.get("text", "") for part in content)
+            if entry["role"] == "user":
+                history.append([content, ""])
+            elif entry["role"] == "assistant" and history:
+                history[-1][1] = content
+        messages = [*(chat_history or []), {"role": "user", "content": message}]
+        for response in rag_chat(message, history, int(chunks), search, get_embedding):
+            yield [*messages, {"role": "assistant", "content": response}], ""
+
     submit.click(respond, [msg, chatbot, num_chunks], [chatbot, msg])
     msg.submit(respond, [msg, chatbot, num_chunks], [chatbot, msg])
     clear.click(lambda: None, None, chatbot, queue=False)
     
     upload_btn.click(process_file, file_input, file_output)
     
-    def search_docs(query, search_type="Combined"):
-        if search_type == "Filename (text)":
-            return storage._search_filename_text(query, k=5)
-        elif search_type == "Content (semantic)":
-            return storage._search_by_content(query, get_embedding, k=5)
-        elif search_type == "Filename (semantic)":
-            return storage._search_by_filename(query, get_embedding, k=5)
-        elif search_type == "Hybrid":
-            return storage.hybrid_search(query, get_embedding, k=5)
-        else:  # Combined (default)
-            return storage.search_similar(query, get_embedding, k=5, search_type="combined")
+    def search_docs(query, request: gr.Request):
+        results = storage.search_similar(query, get_embedding, k=5, owner=owner(request))
+        return [asdict(result) for result in results]
 
     search_btn.click(search_docs, search_query, search_results)
 
-    # --- New Gmail tab (mounted without passing the Blocks object) ---
-    add_gmail_tab(store_email_fn=store_email_document, default_query="in:inbox newer_than:30d")
+    app.unload(add_gmail_tab(store_email_fn=store_email_document, default_query="in:inbox newer_than:30d"))
+
+def launch(**options):
+    if not storage.initialize():
+        raise SystemExit("Failed to initialize storage. Run index provisioning first.")
+    return app.launch(
+        auth=ACCOUNTS, server_name=os.getenv("GRADIO_SERVER_NAME", "127.0.0.1"),
+        server_port=int(os.getenv("GRADIO_SERVER_PORT", "7860")), share=False,
+        app_kwargs={"middleware": [Middleware(PrivateUploads)]},
+        run_history=False, enable_monitoring=False, theme=gr.themes.Soft(), **options,
+    )
+
 
 if __name__ == "__main__":
-    if storage.initialize():
-        logger.info("Storage initialized successfully.")
-        app.launch(server_name="0.0.0.0", server_port=7860, share=False)
-    else:
-        logger.error("Failed to initialize storage. Exiting.")
+    launch()

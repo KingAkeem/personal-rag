@@ -61,7 +61,27 @@ git clone https://github.com/KingAkeem/personal-rag.git
 cd personal-rag
 ```
 
-### 2. Auto-Detect Setup (Recommended)
+### 2. Create local credentials
+
+Create an owner-readable `.env` in the checkout before starting either Compose stack.
+This command creates a new file and refuses to overwrite an existing one.
+
+```bash
+( set -C; umask 077
+  {
+    for key in ELASTIC_PASSWORD KIBANA_PASSWORD RAG_ES_PASSWORD; do
+      printf '%s=%s\n' "$key" "$(openssl rand -hex 32)"
+    done
+    printf 'RAG_USERS={"personal":"%s"}\n' "$(openssl rand -hex 32)"
+  } > .env
+)
+```
+
+Sign in as `personal` using its generated password from the file. Set a distinct
+login for each person in the `RAG_USERS` JSON object. Usernames are persistent
+document owners. Reusing a username grants access to its existing documents.
+
+### Start with auto-detection
 ```bash
 # The script automatically detects your GPU and configures accordingly
 ./scripts/start.sh
@@ -78,9 +98,8 @@ cd personal-rag
 
 ### 4. Access the Application
 - **Main App**: http://localhost:7860
-- **Elasticsearch**: http://localhost:9200
-- **Kibana** (Monitoring): http://localhost:5601
-- **Ollama API**: http://localhost:11434
+
+The backend services are reachable only inside the Compose network.
 
 ## 📁 Project Structure
 
@@ -147,11 +166,6 @@ personal-rag-assistant/
 The app can be configured using environment variables in the Docker Compose files:
 
 ```yaml
-# Elasticsearch Configuration
-ELASTICSEARCH_URL: "http://elasticsearch:9200"
-ELASTICSEARCH_USERNAME: "elastic"
-ELASTICSEARCH_PASSWORD: "changeme"
-
 # Ollama Configuration
 OLLAMA_HOST: "http://ollama:11434"
 
@@ -177,7 +191,14 @@ pip install -r requirements-cpu.txt
 export EMBEDDING_PROVIDER=sentence-transformers
 export EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
 export EMBEDDING_DEVICE=cpu
+export EMBEDDING_DIM=384
 export INDEX_NAME=personal_documents_minilm
+# Provision this index using the Compose setup service and enable its loopback
+# debugging port before running the app directly against it.
+export ES_URL=http://127.0.0.1:9200
+# Pass only runtime credentials to the application.
+export ES_PASSWORD=$(python -c 'from dotenv import dotenv_values; print(dotenv_values(".env")["RAG_ES_PASSWORD"])')
+export RAG_USERS=$(python -c 'from dotenv import dotenv_values; print(dotenv_values(".env")["RAG_USERS"])')
 python3 src/main.py
 ```
 
@@ -189,6 +210,7 @@ For the Docker app, install the optional dependency at build time and pass the s
 INSTALL_CPU_EMBEDDINGS=true \
 EMBEDDING_PROVIDER=sentence-transformers \
 EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2 \
+EMBEDDING_DIM=384 \
 INDEX_NAME=personal_documents_minilm \
 docker compose -f docker-compose.nvidia.yml up --build
 ```
@@ -229,8 +251,8 @@ pip install -r requirements.txt
 PYTHONPATH=src:. python -m unittest discover -s tests -v
 python -m compileall -q src benchmarks tests
 PYTHONPATH=src python benchmarks/run.py --provider hash --output /tmp/personal-rag-benchmark.json
-docker compose -f docker-compose.nvidia.yml config
-docker compose -f docker-compose.amd.yml config
+docker compose -f docker-compose.nvidia.yml config --quiet
+docker compose -f docker-compose.amd.yml config --quiet
 ```
 
 Build the application image without optional CPU embedding dependencies:
@@ -277,7 +299,7 @@ docker exec ollama ollama pull llama2:7b
 **Elasticsearch Health Issues**
 ```bash
 # Check Elasticsearch status
-curl -u elastic:changeme http://localhost:9200/_cluster/health
+docker inspect --format '{{.State.Health.Status}}' elasticsearch
 
 # View Elasticsearch logs
 docker logs elasticsearch -f
@@ -310,11 +332,34 @@ docker stats
 
 ## 🔒 Security Notes
 
-- Default passwords are set to `changeme` - **change these in production**
-- Elasticsearch security is enabled by default
-- The application runs locally by default (server_name="0.0.0.0")
-- Consider using HTTPS and reverse proxy for external access
-- Regularly update Docker images to latest versions
+Both stacks publish only the authenticated UI on host loopback. The container
+listens on its bridge interface so Docker can forward that port. The Docker
+host, administrators, and containers on the private network are trusted.
+Backend HTTP traffic is unencrypted. Keep the Docker network private.
+
+For remote access, keep the loopback mapping and explicitly configure an HTTPS
+reverse proxy on the Docker host pointing to `127.0.0.1:7860`. Restrict inbound
+traffic to the proxy and give each user a separate login. For local debugging,
+add a Compose override with a loopback port on the desired service, for example
+`ports: ["127.0.0.1:9200:9200"]` under `services.elasticsearch`. Equivalent
+local ports for Kibana and Ollama are 5601 and 11434.
+
+A network-isolated check validates credentials before Elasticsearch starts.
+The setup service provisions the configured concrete index,
+adds the owner mapping, and grants `rag_app` read, append and mapping inspection
+privileges on that index. Set `EMBEDDING_DIM` to the chosen model's output
+dimension (384 for the default sentence-transformer). Existing unowned chunks
+are excluded from all user searches. Sign in and re-ingest them as the intended
+owner. On existing volumes, first rotate the Elasticsearch administrator
+password using Elasticsearch's password reset tool and place the matching value
+in `.env`. Changing `ELASTIC_PASSWORD` alone does not rotate a persisted password.
+Recreate the stack after updating accounts or credentials.
+
+Gmail uses Google's read-only scope. Paste your Desktop OAuth client JSON into
+the Gmail tab. Open the Google consent URL and paste the full localhost redirect
+address back into the same tab. The app checks state and uses PKCE. Authorization
+lives in server memory per login and browser session. Closing the tab or a
+30-minute timeout releases it. Reauthorize after restarting the app.
 
 ## 🚀 Performance Tips
 

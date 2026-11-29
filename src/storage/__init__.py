@@ -24,8 +24,8 @@ def create_storage(storage_type: str, **kwargs) -> VectorStorage:
         es_client = Elasticsearch(
             kwargs.get("host", "http://localhost:9200"),
             basic_auth=(
-                kwargs.get("username", "elastic"),
-                kwargs.get("password", "changeme")
+                "rag_app",
+                kwargs["password"]
             ),
             verify_certs=kwargs.get("verify_certs", False)
         )
